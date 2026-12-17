@@ -1,5 +1,6 @@
 #include "kv/store.hpp"
 #include <cctype>
+#include <charconv>
 #include <iostream>
 #include <stdexcept>
 #ifdef _WIN32
@@ -80,6 +81,7 @@ void help() {
                  "DEL key                Delete a key; return 1 if present, else 0\n"
                  "EXISTS key             Return 1 if present, else 0\n"
                  "SCAN [begin [end]]     List sorted keys/values in [begin, end)\n"
+                 "PREFIX prefix [limit]  List keys starting with prefix\n"
                  "FLUSH                  Flush memory to disk (keeps data)\n"
                  "COMPACT                Merge disk tables (keeps live data)\n"
                  "HELP                   Show commands\n"
@@ -112,12 +114,13 @@ int main(int argc, char** argv) {
             for (char& c : command) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
             const auto size = args.size();
             const bool known = command == "SET" || command == "GET" || command == "DEL" ||
-                command == "EXISTS" || command == "SCAN" || command == "FLUSH" ||
+                command == "EXISTS" || command == "SCAN" || command == "PREFIX" || command == "FLUSH" ||
                 command == "COMPACT" || command == "HELP" || command == "EXIT" || command == "QUIT";
             if (!known) { std::cout << "ERR unknown command; type HELP\n"; continue; }
             const bool valid = command == "SET" ? size == 3 :
                 (command == "GET" || command == "DEL" || command == "EXISTS") ? size == 2 :
-                command == "SCAN" ? size <= 3 : size == 1;
+                command == "SCAN" ? size <= 3 :
+                command == "PREFIX" ? size >= 2 && size <= 3 : size == 1;
             if (!valid) { std::cout << "ERR wrong number of arguments; type HELP\n"; continue; }
             if (command == "EXIT" || command == "QUIT") break;
             if (command == "HELP") help();
@@ -130,16 +133,31 @@ int main(int argc, char** argv) {
                 const bool exists = db.get(args[1]).has_value();
                 if (command == "DEL" && exists) db.erase(args[1]);
                 std::cout << (exists ? 1 : 0) << '\n';
-            } else if (command == "SCAN") {
-                if (size == 3 && args[1] > args[2]) { std::cout << "ERR reversed scan bounds\n"; continue; }
+            } else if (command == "SCAN" || command == "PREFIX") {
+                std::optional<std::size_t> remaining;
+                if (command == "PREFIX" && size == 3) {
+                    const auto& argument = args[2];
+                    const auto end = argument.data() + argument.size();
+                    std::size_t limit = 0;
+                    const auto parsed = std::from_chars(argument.data(), end, limit);
+                    if (parsed.ec != std::errc{} || parsed.ptr != end || limit == 0) {
+                        std::cout << "ERR limit must be a positive integer\n";
+                        continue;
+                    }
+                    remaining = limit;
+                }
                 bool empty = true;
-                db.scan_each(size > 1 ? args[1] : "",
-                    size > 2 ? std::optional<std::string_view>(args[2]) : std::nullopt,
-                    [&](auto key, auto value) {
-                        empty = false;
-                        print_value(key); std::cout << " => "; print_value(value); std::cout << '\n';
-                        return true;
-                    });
+                const auto print_row = [&](std::string_view key, std::string_view value) {
+                    empty = false;
+                    print_value(key); std::cout << " => "; print_value(value); std::cout << '\n';
+                    return !remaining || --*remaining != 0;
+                };
+                if (command == "PREFIX") db.scan_prefix(args[1], print_row);
+                else {
+                    if (size == 3 && args[1] > args[2]) { std::cout << "ERR reversed scan bounds\n"; continue; }
+                    db.scan_each(size > 1 ? args[1] : "",
+                        size > 2 ? std::optional<std::string_view>(args[2]) : std::nullopt, print_row);
+                }
                 if (empty) std::cout << "(empty)\n";
             } else {
                 if (command == "FLUSH") db.flush();

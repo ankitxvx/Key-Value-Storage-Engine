@@ -52,6 +52,9 @@ spaces and empty strings. Supported escapes are `\n`, `\r`, `\t`, `\0`, `\\`,
 before executing a command. `GET` and `SCAN` quote and escape their output.
 
 `HELP` lists commands. `SCAN [begin [end]]` streams a sorted half-open range.
+`PREFIX prefix [limit]` lists keys that start with the given bytes in sorted
+order. For example, `PREFIX "user:" 10` returns up to 10 matches. The optional
+limit must be a positive integer, and an empty prefix matches every key.
 `FLUSH` checkpoints data, and `COMPACT` merges
 disk tables; neither command clears the database. `EXIT`, `QUIT`, or end-of-input
 closes the shell. Storage errors exit with a nonzero status; command syntax
@@ -137,6 +140,10 @@ at a snapshot. It captures the active rows and pins the frozen MemTable and tabl
 files before releasing the mutex. Callback views last for the duration of the
 call to the visitor. `Iterator` also exposes `begin()`/`end()` for range loops.
 Calling `key()` or `value()` on an exhausted iterator throws.
+
+`scan_prefix(prefix, visitor)` and `scan_prefix(prefix, snapshot, visitor)`
+stream keys with a matching byte prefix. Prefixes can contain any byte,
+including NUL. Return false from the visitor to stop early.
 
 Use `write_batch_if_unchanged(snapshot, mutations)` for optimistic
 read-modify-write. Read through the snapshot, compute the mutations, and submit
