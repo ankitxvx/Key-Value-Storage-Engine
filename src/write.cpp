@@ -4,8 +4,13 @@
 
 namespace kv {
 
-void Store::Impl::submit(const std::vector<Mutation>& mutations) {
-    if (mutations.empty()) return;
+bool Store::Impl::submit(const std::vector<Mutation>& mutations, std::optional<std::uint64_t> expected) {
+    if (mutations.empty()) {
+        if (!expected) return true;
+        std::lock_guard<std::mutex> guard(mutex);
+        healthy();
+        return *expected == sequence;
+    }
     std::size_t total = mutations.size() == 1 ? 0 : 17;
     for (const auto& m : mutations) {
         if (m.type != Mutation::Type::Put && m.type != Mutation::Type::Erase)
@@ -20,7 +25,7 @@ void Store::Impl::submit(const std::vector<Mutation>& mutations) {
     const auto start = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> guard(mutex);
     healthy();
-    Request request{mutations, false, {}};
+    Request request{mutations, expected, false, false, {}};
     writers.push_back(&request);
     cv.wait(guard, [&] { return request.done || (!writer_active && (error || writers.front() == &request)); });
     if (!request.done && !error) {
@@ -36,8 +41,10 @@ void Store::Impl::submit(const std::vector<Mutation>& mutations) {
             std::vector<std::vector<Record>> groups;
             auto next = sequence;
             for (std::size_t i = 0; i < count; ++i) {
+                auto& queued = *writers[i];
+                if (queued.expected && *queued.expected != next) continue;
                 groups.emplace_back();
-                for (const auto& m : writers[i]->mutations) {
+                for (const auto& m : queued.mutations) {
                     if (next == std::numeric_limits<std::uint64_t>::max()) fail("Sequence exhausted");
                     groups.back().push_back({++next, m.type == Mutation::Type::Erase, m.key, m.value});
                 }
@@ -46,16 +53,19 @@ void Store::Impl::submit(const std::vector<Mutation>& mutations) {
                 wal->write(frame);
                 counters.wal_bytes_written += frame.size();
                 inject(options.fault_injector, "wal.after_write");
+                queued.accepted = true;
             }
-            inject(options.fault_injector, "wal.sync");
-            wal->sync();
-            inject(options.fault_injector, "wal.after_sync");
-            ++counters.wal_syncs;
-            if (count > 1) counters.grouped_requests += count;
-            for (const auto& group : groups) for (const auto& r : group) add(r);
-            sequence = next;
-            counters.writes += next - (groups.front().front().sequence - 1);
-            counters.batches += count;
+            if (!groups.empty()) {
+                inject(options.fault_injector, "wal.sync");
+                wal->sync();
+                inject(options.fault_injector, "wal.after_sync");
+                ++counters.wal_syncs;
+                if (groups.size() > 1) counters.grouped_requests += groups.size();
+                for (const auto& group : groups) for (const auto& r : group) add(r);
+                counters.writes += next - sequence;
+                sequence = next;
+                counters.batches += groups.size();
+            }
         } catch (...) { error = std::current_exception(); }
         for (std::size_t i = 0; i < count; ++i) {
             writers.front()->error = error;
@@ -72,7 +82,8 @@ void Store::Impl::submit(const std::vector<Mutation>& mutations) {
         cv.notify_all();
     }
     if (request.error) std::rethrow_exception(request.error);
-    counters.write_latency_ns += elapsed_ns(start);
+    if (request.accepted) counters.write_latency_ns += elapsed_ns(start);
+    return request.accepted;
 }
 
 void Store::Impl::checkpoint_wal() {

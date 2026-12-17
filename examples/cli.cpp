@@ -55,7 +55,7 @@ std::vector<std::string> tokenize(const std::string& line) {
     return tokens;
 }
 
-void print_value(const std::string& value) {
+void print_value(std::string_view value) {
     constexpr char hex[] = "0123456789abcdef";
     std::cout << '"';
     for (unsigned char c : value) {
@@ -85,8 +85,7 @@ void help() {
                  "HELP                   Show commands\n"
                  "EXIT / QUIT            Close the database\n"
                  "Use single/double quotes for spaces or empty strings.\n"
-                 "Escapes: \\n \\r \\t \\0 \\\\ \\\" \\' and escaped space.\n"
-                 "SCAN is a materialized range scan, not Redis cursor SCAN.\n";
+                 "Escapes: \\n \\r \\t \\0 \\\\ \\\" \\' and escaped space.\n";
 }
 }
 
@@ -133,12 +132,15 @@ int main(int argc, char** argv) {
                 std::cout << (exists ? 1 : 0) << '\n';
             } else if (command == "SCAN") {
                 if (size == 3 && args[1] > args[2]) { std::cout << "ERR reversed scan bounds\n"; continue; }
-                const auto rows = db.scan(size > 1 ? args[1] : "",
-                    size > 2 ? std::optional<std::string_view>(args[2]) : std::nullopt);
-                if (rows.empty()) std::cout << "(empty)\n";
-                for (const auto& row : rows) {
-                    print_value(row.first); std::cout << " => "; print_value(row.second); std::cout << '\n';
-                }
+                bool empty = true;
+                db.scan_each(size > 1 ? args[1] : "",
+                    size > 2 ? std::optional<std::string_view>(args[2]) : std::nullopt,
+                    [&](auto key, auto value) {
+                        empty = false;
+                        print_value(key); std::cout << " => "; print_value(value); std::cout << '\n';
+                        return true;
+                    });
+                if (empty) std::cout << "(empty)\n";
             } else {
                 if (command == "FLUSH") db.flush();
                 else db.compact();

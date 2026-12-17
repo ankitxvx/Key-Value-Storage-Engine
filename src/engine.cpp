@@ -62,8 +62,14 @@ Store::Impl::Impl(const fs::path& dir, Options opts) : directory(fs::absolute(di
     std::set<fs::path> live;
     for (const auto& table : tables) live.insert(table->path);
     for (const auto& entry : fs::directory_iterator(directory)) {
-        if (table_name(entry.path().filename().string()) && !live.count(entry.path())) {
-            std::error_code ignored; fs::remove(entry.path(), ignored);
+        const auto name = entry.path().filename().string();
+        const auto suffix = name.rfind(".idx");
+        const bool index = suffix != std::string::npos && name.substr(suffix) == ".idx";
+        const bool temporary = suffix != std::string::npos && name.substr(suffix) == ".idx.tmp";
+        const auto owner = index || temporary ? name.substr(0, suffix) : name;
+        if (table_name(owner) && (temporary || !live.count(directory / owner))) {
+            std::error_code ignored;
+            fs::remove(entry.path(), ignored);
         }
     }
     worker = std::thread([this] { work(); });

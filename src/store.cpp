@@ -7,12 +7,14 @@ Store::~Store() = default;
 void Store::put(std::string_view key, std::string_view value) { write_batch({Mutation::put(std::string(key), std::string(value))}); }
 void Store::erase(std::string_view key) { write_batch({Mutation::erase(std::string(key))}); }
 void Store::write_batch(const std::vector<Mutation>& mutations) { impl_->submit(mutations); }
+bool Store::write_batch_if_unchanged(const Snapshot& snapshot, const std::vector<Mutation>& mutations) {
+    if (snapshot.owner_ != impl_->identity) throw std::invalid_argument("Snapshot belongs to another Store");
+    return impl_->submit(mutations, snapshot.sequence_);
+}
 std::optional<std::string> Store::get(std::string_view key) const {
-    std::lock_guard<std::mutex> guard(impl_->mutex);
-    return impl_->read(key, impl_->sequence);
+    return impl_->read(key, std::nullopt);
 }
 std::optional<std::string> Store::get(std::string_view key, const Snapshot& snapshot) const {
-    std::lock_guard<std::mutex> guard(impl_->mutex);
     if (snapshot.owner_ != impl_->identity) throw std::invalid_argument("Snapshot belongs to another Store");
     return impl_->read(key, snapshot.sequence_);
 }
@@ -34,13 +36,23 @@ void Store::compact() {
     impl_->healthy();
 }
 Rows Store::scan(std::string_view begin, std::optional<std::string_view> end) const {
-    std::lock_guard<std::mutex> guard(impl_->mutex);
-    return impl_->scan(begin, end, impl_->sequence);
+    Rows rows;
+    scan_each(begin, end, [&](auto key, auto value) { rows.emplace_back(key, value); return true; });
+    return rows;
 }
 Rows Store::scan(std::string_view begin, std::optional<std::string_view> end, const Snapshot& snapshot) const {
-    std::lock_guard<std::mutex> guard(impl_->mutex);
+    Rows rows;
+    scan_each(begin, end, snapshot, [&](auto key, auto value) { rows.emplace_back(key, value); return true; });
+    return rows;
+}
+void Store::scan_each(std::string_view begin, std::optional<std::string_view> end,
+                      const ScanVisitor& visit) const {
+    impl_->scan(begin, end, std::nullopt, visit);
+}
+void Store::scan_each(std::string_view begin, std::optional<std::string_view> end,
+                      const Snapshot& snapshot, const ScanVisitor& visit) const {
     if (snapshot.owner_ != impl_->identity) throw std::invalid_argument("Snapshot belongs to another Store");
-    return impl_->scan(begin, end, snapshot.sequence_);
+    impl_->scan(begin, end, snapshot.sequence_, visit);
 }
 Iterator Store::iterator() const { return Iterator(scan()); }
 Iterator Store::iterator(const Snapshot& snapshot) const { return Iterator(scan({}, std::nullopt, snapshot)); }

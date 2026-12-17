@@ -51,8 +51,8 @@ spaces and empty strings. Supported escapes are `\n`, `\r`, `\t`, `\0`, `\\`,
 `\"`, `\'`, and backslash followed by a space. Malformed input is rejected
 before executing a command. `GET` and `SCAN` quote and escape their output.
 
-`HELP` lists commands. `SCAN [begin [end]]` materializes a sorted half-open range;
-it is not Redis cursor-based SCAN. `FLUSH` checkpoints data, and `COMPACT` merges
+`HELP` lists commands. `SCAN [begin [end]]` streams a sorted half-open range.
+`FLUSH` checkpoints data, and `COMPACT` merges
 disk tables; neither command clears the database. `EXIT`, `QUIT`, or end-of-input
 closes the shell. Storage errors exit with a nonzero status; command syntax
 errors print `ERR` and allow another command.
@@ -114,6 +114,10 @@ auto old = db.get("user:100", snapshot);     // optional<string>{"Ada"}
 for (const auto& [key, value] : db.scan("user:100", "user:200")) {
     // Sorted, half-open range [user:100, user:200).
 }
+db.scan_each("user:100", "user:200", [](std::string_view key, std::string_view value) {
+    // Process the row here. Return false to stop early.
+    return true;
+});
 auto it = db.iterator(snapshot);
 it.seek("user:100");
 if (it.valid()) { auto value = it.value(); it.next(); }
@@ -128,8 +132,16 @@ auto stats = db.metrics();
 `scan()` accepts an optional upper bound; omit it to scan through the end.
 `scan(begin, end, snapshot)` reads historical data. Scans and iterators materialize
 their results into owned memory; they are consistent and remain usable after
-the Store is closed. `Iterator` also exposes `begin()`/`end()` for range loops.
+the Store is closed. `scan_each()` streams the same consistent range, optionally
+at a snapshot. It captures the active rows and pins the frozen MemTable and table
+files before releasing the mutex. Callback views last for the duration of the
+call to the visitor. `Iterator` also exposes `begin()`/`end()` for range loops.
 Calling `key()` or `value()` on an exhausted iterator throws.
+
+Use `write_batch_if_unchanged(snapshot, mutations)` for optimistic
+read-modify-write. Read through the snapshot, compute the mutations, and submit
+them with that snapshot. A commit anywhere in the Store since the snapshot
+causes the call to return false. Retry from a fresh snapshot if appropriate.
 
 ## Durability and recovery
 
@@ -143,8 +155,9 @@ payload limit is 64 MiB per single record or complete batch, including framing.
 Concurrent writers queue briefly and share a WAL sync. Each request retains its
 own atomic envelope. Successful calls return only after `_commit` on Windows or
 `fsync` on POSIX, followed by in-memory publication. A failed or interrupted call
-may have committed; applications must account for that ambiguity. Group commit
-does not introduce read-modify-write transactions or conflict detection.
+may have committed; applications must account for that ambiguity. Conditional
+batches check the snapshot sequence in commit order, including earlier requests
+in the same WAL sync group.
 
 The worker freezes the active MemTable and writes an immutable SSTable outside
 the main mutex. Writes proceed into a new active MemTable. If that fills before
@@ -177,11 +190,14 @@ final WAL records are treated as torn writes. Do not modify database files exter
 
 ## Compaction and snapshots
 
-Automatic compaction merges the live SSTables once the configured table count is
-reached. `compact()` requests it explicitly, including for a single table. The
-merge runs on the worker while foreground operations continue. It replaces all
-input tables through one manifest update and only then retires the old files.
-Backups hold references to their source tables, delaying physical deletion.
+Once the configured table count is reached, automatic compaction selects the
+smallest contiguous run by total bytes. The run contains half the trigger count,
+with a minimum of two tables. Explicit `compact()` merges all live tables.
+Both stream sorted records, retaining a record per input in the merge queue and
+building the sparse index and Bloom filter for the replacement table. The
+worker gives due compaction a turn after at most one additional flush. One
+manifest update publishes the new table set before the old files are retired.
+Reads, scans, and backups pin their source tables until finished.
 
 Snapshots register a shared sequence pin. Copies share that pin; releasing the
 last copy unpins it. Compaction retains all versions newer than the oldest live
@@ -198,12 +214,17 @@ boundaries of each block, rather than an entry for every key/version. Blocks nev
 split a key's version history, so a hot key can exceed the target block size.
 
 An LRU cache stores decoded blocks within an approximate accounted byte budget.
-Oversized blocks bypass the cache. Indexes and Bloom filters are rebuilt while
-validating tables on open; this saves permanent index format complexity but makes
-startup linear in live table data. Blocks are decoded sequentially on a cache miss.
+Oversized blocks bypass the cache. Cache misses decode blocks sequentially
+outside the main mutex. The default open validates every record and rebuilds
+indexes and Bloom filters, so startup remains linear in live table data. Set
+`verify_tables_on_open = false` to cache this metadata in checksummed `.idx`
+files and reuse it on subsequent opens. Missing or invalid cache files trigger
+full validation and an index rebuild. On fast opens, record checksums are
+checked as records are read. Backups contain the underlying data files and
+rebuild cached indexes when opened with the fast-open option.
 
 `metrics()` exposes per-open-instance counters for mutations, batches, reads,
-scans, WAL syncs/bytes, grouped requests, cache hits/misses, disk block reads, Bloom
+scans, WAL syncs/bytes, grouped requests, point-read cache hits/misses, disk block reads, Bloom
 skips, flushes, compactions, reclaimed versions, and cumulative successful point
 read/write latency. Gauges include sequence/checkpoint, active snapshots, live
 SSTable bytes/count, sparse index entries, Bloom bytes, cache bytes, and MemTable
@@ -215,9 +236,10 @@ bytes. Retired files pinned by a backup are excluded from live SSTable gauges.
 | `block_bytes` | 16 KiB | Target sparse-index/cache block size |
 | `cache_bytes` | 8 MiB | Accounted decoded block budget; zero disables caching |
 | `bloom_bits_per_key` | 10 | Filter size, seven hash probes; zero disables filters |
-| `compaction_table_trigger` | 8 | Automatic merge threshold; zero disables, one is invalid |
+| `compaction_table_trigger` | 8 | Automatic partial merge threshold; zero disables, one is invalid |
 | `group_commit_delay_us` | 200 | Collection interval; OS scheduling can extend it; zero removes deliberate wait |
 | `fault_injector` | empty | Thread-safe test callback for named failure/crash points |
+| `verify_tables_on_open` | true | Validate all table records on open; false enables reusable sparse index and Bloom filter caches |
 
 ## Backup and restore
 
@@ -277,12 +299,13 @@ and their conditions are in [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
 
 ## Remaining boundaries
 
-This is a working learning-scale engine, not a production database. Full compaction
-materializes its input in memory, and scans materialize results. It uses one worker
-and a mutex for foreground operations; it has no lock-free reads, leveled/tiered
-scheduling, compression, replication, or transactional read-modify-write API.
-Compaction is prioritized after pending flush work and can be delayed by sustained
-writes. OS allocator overhead is not included exactly in memory gauges.
+This embedded engine opens each database directory in one process. It has one
+background worker and uses a mutex for in-memory state and WAL publication.
+Durable writes wait for a WAL sync. Explicit full compaction rewrites surviving
+records, and long-lived snapshots can delay reclamation. `scan()` and
+`iterator()` still retain their results in memory. The project has no network
+server, replication, or compression. Memory gauges approximate allocator
+overhead.
 
 Write/flush/compaction IO failures poison the instance and propagate to waiters;
 close and reopen before further use. Backup-copy failures leave the source usable.

@@ -5,6 +5,7 @@ namespace kv {
 
 void Store::Impl::work() noexcept {
     std::unique_lock<std::mutex> guard(mutex);
+    bool flushed = false;
     try {
         while (true) {
             cv.wait(guard, [&] { return stopping || error || immutable ||
@@ -12,7 +13,9 @@ void Store::Impl::work() noexcept {
                 compact_requested > compact_completed ||
                 (options.compaction_table_trigger && tables.size() >= options.compaction_table_trigger); });
             if (stopping || error) return;
-            if (!immutable && !memtable.empty() &&
+            const bool merge_due = compact_requested > compact_completed ||
+                (options.compaction_table_trigger && tables.size() >= options.compaction_table_trigger);
+            if ((!merge_due || !flushed) && !immutable && !memtable.empty() &&
                 (memory_bytes >= options.memtable_bytes || flush_target > checkpoint)) {
                 immutable = std::make_shared<MemTable>(std::move(memtable));
                 memtable.clear();
@@ -36,34 +39,58 @@ void Store::Impl::work() noexcept {
                 checkpoint_wal();
                 immutable.reset(); immutable_bytes = 0;
                 ++counters.flushes;
+                flushed = true;
                 cv.notify_all();
                 continue;
             }
             const auto ticket = compact_requested;
-            const auto inputs = tables;
+            std::size_t first = 0, count = tables.size();
+            if (ticket == compact_completed) {
+                // Merge a small contiguous run, preserving sequence order across
+                // the untouched tables on either side.
+                count = std::max<std::size_t>(2, options.compaction_table_trigger / 2);
+                std::uint64_t bytes = 0;
+                for (std::size_t i = 0; i < count; ++i) bytes += tables[i]->bytes;
+                auto best = bytes;
+                for (auto i = count; i < tables.size(); ++i) {
+                    bytes -= tables[i - count]->bytes;
+                    bytes += tables[i]->bytes;
+                    if (bytes < best) {
+                        best = bytes;
+                        first = i - count + 1;
+                    }
+                }
+            }
+            const auto start = tables.begin() + first;
+            const auto end = start + count;
+            const Tables inputs(start, end);
+            Tables replacement(tables.begin(), start);
+            const Tables remaining(end, tables.end());
             const auto floor = oldest_snapshot();
             const auto path = allocate_table();
             guard.unlock();
             inject(options.fault_injector, "compaction.merge");
-            MemTable merged;
+            TableMerge merged(inputs, {});
+            TableWriter output(path, options);
             std::uint64_t before = 0, after = 0;
-            for (const auto& table : inputs) for (const auto& block : table->index)
-                for (auto& r : read_block(*table, block)) { merged[r.key].push_back(std::move(r)); ++before; }
-            for (auto it = merged.begin(); it != merged.end();) {
-                auto& versions = it->second;
-                std::sort(versions.begin(), versions.end(), [](const Record& a, const Record& b) { return a.sequence < b.sequence; });
-                const auto above = std::upper_bound(versions.begin(), versions.end(), floor,
-                    [](auto seq, const Record& r) { return seq < r.sequence; });
-                if (above != versions.begin()) {
-                    const auto base = above - 1;
-                    // All older disk tables are inputs: a base tombstone can be dropped.
-                    versions.erase(versions.begin(), base->tombstone ? above : base);
+            while (!merged.empty()) {
+                const auto key = merged.front().key;
+                bool kept_base = false;
+                while (!merged.empty() && merged.front().key == key) {
+                    const auto record = merged.next();
+                    ++before;
+                    if (record.sequence <= floor) {
+                        if (kept_base) continue;
+                        kept_base = true;
+                        // Preserve a base tombstone if an older table could hold its key.
+                        if (first == 0 && record.tombstone) continue;
+                    }
+                    output.append(record);
+                    ++after;
                 }
-                after += versions.size();
-                if (versions.empty()) it = merged.erase(it); else ++it;
             }
-            Tables replacement;
-            if (!merged.empty()) replacement.push_back(write_table(path, merged, options));
+            if (auto table = output.finish()) replacement.push_back(std::move(table));
+            replacement.insert(replacement.end(), remaining.begin(), remaining.end());
             inject(options.fault_injector, "compaction.before_publish");
             guard.lock();
             healthy();
@@ -75,6 +102,7 @@ void Store::Impl::work() noexcept {
             ++counters.compactions;
             counters.versions_reclaimed += before - after;
             compact_completed = ticket;
+            flushed = false;
             cv.notify_all();
         }
     } catch (...) {

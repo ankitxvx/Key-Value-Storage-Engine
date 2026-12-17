@@ -9,8 +9,11 @@ std::uint64_t Bloom::hash(std::string_view key) {
 }
 
 void Bloom::add(std::string_view key) {
+    add_hash(hash(key));
+}
+
+void Bloom::add_hash(std::uint64_t h) {
     if (bits.empty()) return;
-    auto h = hash(key);
     const auto delta = ((h >> 33) | (h << 31)) | 1;
     for (int i = 0; i < 7; ++i, h += delta) {
         const auto bit = h % (bits.size() * 8);

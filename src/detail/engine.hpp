@@ -41,7 +41,8 @@ struct Store::Impl {
     mutable std::size_t cache_size = 0;
     struct Request {
         const std::vector<Mutation>& mutations;
-        bool done = false;
+        std::optional<std::uint64_t> expected;
+        bool done = false, accepted = false;
         std::exception_ptr error;
     };
     std::deque<Request*> writers;
@@ -52,13 +53,14 @@ struct Store::Impl {
     void add(const Record& r);
     fs::path allocate_table();
     std::uint64_t oldest_snapshot();
-    void submit(const std::vector<Mutation>& mutations);
+    bool submit(const std::vector<Mutation>& mutations, std::optional<std::uint64_t> expected = std::nullopt);
     void checkpoint_wal();
     void work() noexcept;
     void flush();
     std::shared_ptr<const std::vector<Record>> block(const Table& table, const Block& part) const;
     static const Record* mem_read(const MemTable& data, std::string_view key, std::uint64_t visible);
-    std::optional<std::string> read(std::string_view key, std::uint64_t visible) const;
-    Rows scan(std::string_view begin, std::optional<std::string_view> end, std::uint64_t visible) const;
+    std::optional<std::string> read(std::string_view key, std::optional<std::uint64_t> visible) const;
+    void scan(std::string_view begin, std::optional<std::string_view> end, std::optional<std::uint64_t> visible,
+              const ScanVisitor& visit) const;
 };
 } // namespace kv

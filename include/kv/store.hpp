@@ -22,6 +22,7 @@ struct Options {
     std::uint32_t group_commit_delay_us = 200;
     // Test seam: may throw or terminate the process. Called on caller/worker threads.
     std::function<void(std::string_view)> fault_injector;
+    bool verify_tables_on_open = true;
 };
 
 struct Mutation {
@@ -37,6 +38,7 @@ struct Mutation {
 
 using Entry = std::pair<std::string, std::string>;
 using Rows = std::vector<Entry>;
+using ScanVisitor = std::function<bool(std::string_view key, std::string_view value)>;
 
 // Owns a materialized consistent view; remains usable after Store destruction.
 class Iterator {
@@ -94,6 +96,9 @@ public:
     void put(std::string_view key, std::string_view value);
     void erase(std::string_view key);
     void write_batch(const std::vector<Mutation>& mutations);
+    // Commit atomically if no mutation has committed since snapshot. On
+    // conflict, returns false without writing any mutations to the WAL.
+    bool write_batch_if_unchanged(const Snapshot& snapshot, const std::vector<Mutation>& mutations);
     std::optional<std::string> get(std::string_view key) const;
     std::optional<std::string> get(std::string_view key, const Snapshot& snapshot) const;
     Snapshot snapshot() const;
@@ -102,6 +107,11 @@ public:
     // Half-open range [begin, end); nullopt means no upper bound.
     Rows scan(std::string_view begin = {}, std::optional<std::string_view> end = std::nullopt) const;
     Rows scan(std::string_view begin, std::optional<std::string_view> end, const Snapshot& snapshot) const;
+    // Visit a consistent range in key order. Return false to stop.
+    // Key and value views are valid only for the duration of the callback.
+    void scan_each(std::string_view begin, std::optional<std::string_view> end, const ScanVisitor& visit) const;
+    void scan_each(std::string_view begin, std::optional<std::string_view> end, const Snapshot& snapshot,
+                   const ScanVisitor& visit) const;
     Iterator iterator() const;
     Iterator iterator(const Snapshot& snapshot) const;
     Metrics metrics() const;

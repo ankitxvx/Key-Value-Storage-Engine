@@ -129,6 +129,112 @@ int main(int argc, char** argv) {
             check(db.get("x") == "2", "duplicate keys in batch");
         }
         {
+            kv::Store db(root / "streaming-scan", manual);
+            db.put("a", "old"); db.put("b", "old"); db.flush();
+            db.put("c", "active");
+            std::promise<void> started, resume;
+            auto pause = resume.get_future();
+            auto scan = std::async(std::launch::async, [&] {
+                kv::Rows rows;
+                db.scan_each("", std::nullopt, [&](auto key, auto value) {
+                    rows.emplace_back(key, value);
+                    if (rows.size() == 1) { started.set_value(); pause.wait(); }
+                    return true;
+                });
+                return rows;
+            });
+            const auto ready = started.get_future().wait_for(2s) == std::future_status::ready;
+            auto writer = std::async(std::launch::async, [&] {
+                db.put("b", "new"); db.erase("c"); db.put("d", "new"); db.compact();
+            });
+            const auto concurrent = writer.wait_for(2s) == std::future_status::ready;
+            resume.set_value();
+            writer.get();
+            check(ready && concurrent, "scan callback blocked write and compaction");
+            check(scan.get() == kv::Rows{{"a", "old"}, {"b", "old"}, {"c", "active"}},
+                  "streaming scan view changed during compaction");
+            int visited = 0;
+            db.scan_each("b", std::nullopt, [&](auto key, auto value) {
+                ++visited;
+                check(key == "b" && value == "new", "stream range start");
+                return false;
+            });
+            check(visited == 1, "stream scan did not stop");
+        }
+        {
+            auto opts = manual;
+            opts.group_commit_delay_us = 10000;
+            const auto dir = root / "conditional";
+            {
+                kv::Store db(dir, opts);
+                db.put("key", "base");
+                const auto view = db.snapshot();
+                auto update = [&](const std::string& value) {
+                    return db.write_batch_if_unchanged(view, {kv::Mutation::put("key", value),
+                                                             kv::Mutation::put("related", value)});
+                };
+                auto first = std::async(std::launch::async, [&] { return update("one"); });
+                auto second = std::async(std::launch::async, [&] { return update("two"); });
+                const auto a = first.get();
+                const auto b = second.get();
+                check(a != b, "both or neither conditional writes succeeded");
+                const auto committed = a ? "one" : "two";
+                check(db.get("key") == committed && db.get("related") == committed, "conditional batch was not atomic");
+                const auto before = db.metrics();
+                check(!update("stale") && db.metrics().wal_syncs == before.wal_syncs, "conflict reached WAL");
+            }
+            kv::Store reopened(dir, manual);
+            check(reopened.get("key") == reopened.get("related") && reopened.metrics().sequence == 3,
+                  "conditional batch did not recover");
+        }
+        {
+            auto opts = manual;
+            opts.compaction_table_trigger = 4;
+            std::promise<void> merged;
+            std::atomic<bool> notified{false};
+            opts.fault_injector = [&](std::string_view point) {
+                if (point == "compaction.after_manifest" && !notified.exchange(true)) merged.set_value();
+            };
+            const auto dir = root / "partial-merge";
+            {
+                kv::Store db(dir, opts);
+                db.put("gone", std::string(32768, 'x')); db.flush();
+                db.erase("gone"); db.flush();
+                db.put("x", "short"); db.flush();
+                db.put("y", "short"); db.flush();
+                check(merged.get_future().wait_for(2s) == std::future_status::ready, "partial merge did not run");
+                check(db.metrics().sstables == 3 && fs::exists(dir / "table-1.sst"), "automatic merge rewrote the large table");
+                check(!db.get("gone") && db.get("x") == "short" && db.get("y") == "short", "partial merge lost records");
+            }
+            kv::Store reopened(dir, manual);
+            check(!reopened.get("gone"), "partial merge resurrected a deleted key");
+            reopened.compact();
+            check(!reopened.get("gone") && reopened.metrics().sstables == 1, "full merge after partial merge");
+        }
+        {
+            auto opts = manual;
+            opts.verify_tables_on_open = false;
+            const auto dir = root / "fast-open";
+            const auto table = dir / "table-1.sst";
+            const auto index = dir / "table-1.sst.idx";
+            { kv::Store db(dir, manual); db.put("key", "value"); db.flush(); }
+            { kv::Store db(dir, opts); check(db.get("key") == "value" && fs::exists(index), "index was not built"); }
+            const auto original = bytes(table);
+            const auto stamp = fs::last_write_time(table);
+            auto corrupt = original;
+            corrupt.back() ^= 1;
+            replace(table, corrupt);
+            fs::last_write_time(table, stamp);
+            {
+                kv::Store db(dir, opts);
+                throws([&] { db.get("key"); }, "fast open bypassed the record checksum on read");
+            }
+            throws([&] { kv::Store db(dir, manual); }, "full verification missed damaged table");
+            replace(table, original);
+            replace(index, "bad index");
+            { kv::Store db(dir, opts); check(db.get("key") == "value" && bytes(index) != "bad index", "index recovery failed"); }
+        }
+        {
             std::string wal;
             std::size_t stable_end;
             {
