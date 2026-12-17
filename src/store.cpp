@@ -1,6 +1,24 @@
 #include "detail/engine.hpp"
+#include <limits>
 
 namespace kv {
+
+namespace {
+
+std::optional<std::string> prefix_upper_bound(std::string_view prefix) {
+    std::string bound(prefix);
+    while (!bound.empty()) {
+        const auto last = static_cast<unsigned char>(bound.back());
+        if (last != std::numeric_limits<unsigned char>::max()) {
+            bound.back() = static_cast<char>(last + 1);
+            return bound;
+        }
+        bound.pop_back();
+    }
+    return std::nullopt;
+}
+
+} // namespace
 
 Store::Store(const fs::path& directory, Options options) : impl_(std::make_unique<Impl>(directory, std::move(options))) {}
 Store::~Store() = default;
@@ -53,6 +71,14 @@ void Store::scan_each(std::string_view begin, std::optional<std::string_view> en
                       const Snapshot& snapshot, const ScanVisitor& visit) const {
     if (snapshot.owner_ != impl_->identity) throw std::invalid_argument("Snapshot belongs to another Store");
     impl_->scan(begin, end, snapshot.sequence_, visit);
+}
+void Store::scan_prefix(std::string_view prefix, const ScanVisitor& visit) const {
+    const auto end = prefix_upper_bound(prefix);
+    scan_each(prefix, end, visit);
+}
+void Store::scan_prefix(std::string_view prefix, const Snapshot& snapshot, const ScanVisitor& visit) const {
+    const auto end = prefix_upper_bound(prefix);
+    scan_each(prefix, end, snapshot, visit);
 }
 Iterator Store::iterator() const { return Iterator(scan()); }
 Iterator Store::iterator(const Snapshot& snapshot) const { return Iterator(scan({}, std::nullopt, snapshot)); }

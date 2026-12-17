@@ -162,6 +162,35 @@ int main(int argc, char** argv) {
             check(visited == 1, "stream scan did not stop");
         }
         {
+            kv::Store db(root / "prefix", manual);
+            const std::string prefix("\0\xff", 2);
+            const std::string max_prefix("\xff\xff", 2);
+            db.put("", "empty");
+            db.put(prefix, "exact");
+            db.put(prefix + "a", "child");
+            db.put(std::string("\x01", 1), "next");
+            db.put(max_prefix, "last");
+            db.put(max_prefix + "a", "last child");
+            db.flush();
+            const auto snapshot = db.snapshot();
+            db.erase(prefix);
+            const auto collect = [](auto& rows) {
+                return [&rows](std::string_view key, std::string_view value) {
+                    rows.emplace_back(key, value);
+                    return true;
+                };
+            };
+            kv::Rows current, historical, last, all;
+            db.scan_prefix(prefix, collect(current));
+            db.scan_prefix(prefix, snapshot, collect(historical));
+            db.scan_prefix(max_prefix, collect(last));
+            db.scan_prefix("", collect(all));
+            check(current == kv::Rows{{prefix + "a", "child"}}, "binary prefix leaked an adjacent key");
+            check(historical == kv::Rows{{prefix, "exact"}, {prefix + "a", "child"}}, "snapshot prefix lost exact key");
+            check(last == kv::Rows{{max_prefix, "last"}, {max_prefix + "a", "last child"}}, "maximal prefix lost keys");
+            check(all == db.scan(), "empty prefix did not match the full range");
+        }
+        {
             auto opts = manual;
             opts.group_commit_delay_us = 10000;
             const auto dir = root / "conditional";

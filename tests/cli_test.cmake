@@ -60,4 +60,30 @@ OK
 ]=])
 # EOF also closes cleanly, and a deletion stays deleted after reopen.
 run_cli("GET binary\nGET name\n" "(nil)\n\"Ankit Kumar\"\n")
+run_cli([=[SET "user:a" Ada
+SET "user:b" Ben
+SET "user\0c" Cy
+prefix "user:" 1
+PREFIX "user:"
+PREFIX "user\0"
+PREFIX missing
+PREFIX "" 1
+PREFIX user 0
+PREFIX user 1x
+PREFIX user 999999999999999999999999999999999999
+PREFIX
+]=] [=[OK
+OK
+OK
+"user:a" => "Ada"
+"user:a" => "Ada"
+"user:b" => "Ben"
+"user\0c" => "Cy"
+(empty)
+"empty" => ""
+ERR limit must be a positive integer
+ERR limit must be a positive integer
+ERR limit must be a positive integer
+ERR wrong number of arguments; type HELP
+]=])
 file(REMOVE_RECURSE "${root}")

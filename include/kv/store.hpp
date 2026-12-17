@@ -112,6 +112,9 @@ public:
     void scan_each(std::string_view begin, std::optional<std::string_view> end, const ScanVisitor& visit) const;
     void scan_each(std::string_view begin, std::optional<std::string_view> end, const Snapshot& snapshot,
                    const ScanVisitor& visit) const;
+    // Visit keys starting with prefix in byte order. An empty prefix matches every key.
+    void scan_prefix(std::string_view prefix, const ScanVisitor& visit) const;
+    void scan_prefix(std::string_view prefix, const Snapshot& snapshot, const ScanVisitor& visit) const;
     Iterator iterator() const;
     Iterator iterator(const Snapshot& snapshot) const;
     Metrics metrics() const;
